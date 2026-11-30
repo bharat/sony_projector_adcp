@@ -23,6 +23,7 @@ class SonyProjectorADCP:
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._lock = asyncio.Lock()
+        self._rejected_commands: set = set()
 
     async def connect(self) -> bool:
         """Connect to the projector and authenticate if needed."""
@@ -115,6 +116,44 @@ class SonyProjectorADCP:
             _LOGGER.error("Error writing to projector: %s", e)
             raise
 
+    def _log_command_error(self, command: str, response: str) -> None:
+        """Log an err_ response at a level matching how expected it is.
+
+        Callers treat a failed query as "keep the previous value", so a routine
+        err_ reply is not an error condition for the integration. Logging every
+        one at ERROR fills the Home Assistant log: a projector that does not
+        implement a command rejects it on every poll, forever.
+        """
+        if response.startswith("err_inactive"):
+            # The projector is in standby, warming up or cooling down. It will
+            # answer once it is fully on, so this is expected during polling.
+            _LOGGER.debug(
+                "Command %s unavailable while projector is inactive: %s",
+                command,
+                response,
+            )
+            return
+
+        if response.startswith("err_cmd"):
+            # The command was not recognised. Usually the model does not
+            # implement it, in which case it is rejected on every poll. It can
+            # also be returned for any command while the projector is in
+            # standby, when standby mode is "low" or network management is
+            # "off", so this is reported rather than treated as unsupported.
+            if command in self._rejected_commands:
+                _LOGGER.debug("Command rejected again: %s (%s)", command, response)
+                return
+            self._rejected_commands.add(command)
+            _LOGGER.warning(
+                "Projector rejected command %s (%s); further occurrences will "
+                "be logged at debug level",
+                command,
+                response,
+            )
+            return
+
+        _LOGGER.error("Command error: %s for command: %s", response, command)
+
     async def send_command(self, command: str) -> Optional[str]:
         """Send a command and return the response."""
         async with self._lock:
@@ -134,7 +173,7 @@ class SonyProjectorADCP:
                 
                 # Check for errors
                 if response.startswith("err_"):
-                    _LOGGER.error("Command error: %s for command: %s", response, command)
+                    self._log_command_error(command, response)
                     return None
                 
                 return response
